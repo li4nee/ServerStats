@@ -1,5 +1,11 @@
 # ServerStats — API Monitoring & Alerting Backend
 
+<p align="center">
+  <img src="server/docs/assets/serverstats-site-screenshot.png" alt="ServerStats homepage showing the monitoring dashboard preview" width="900" />
+</p>
+
+<p align="center"><sub>Live preview: <a href="https://www.serverstats.space">serverstats.space</a></sub></p>
+
 ServerStats tells you what your APIs are doing right now, and tells you fast when they aren't
 doing it well. Drop a per-client API key into your app, and every request you send through it —
 hits, latency, status codes — flows into a live dashboard and a rule engine that notifies your
@@ -38,6 +44,11 @@ rules against fresh metrics and dispatches notifications the moment one crosses 
 
 
 ### Request/event flow
+
+![ServerStats architecture: API events flow through RabbitMQ to background processing, storage, analytics, and alerts](server/docs/architecture.svg)
+
+<sub>Source: [server/docs/architecture.mmd](server/docs/architecture.mmd). Regenerate after editing with:
+`npx @mermaid-js/mermaid-cli -i server/docs/architecture.mmd -o server/docs/architecture.svg -b white --theme neutral`</sub>
 
 1. **Ingest** — a client POSTs to `/api/v1/ingest` with an `x-api-key` header. `validateApiKey`
    resolves the key to a client and its write/read permissions, `rateLimiter` throttles per key via

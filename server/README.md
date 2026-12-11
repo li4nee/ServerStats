@@ -1,169 +1,139 @@
-# ServerStats — API Monitoring & Alerting Backend
+<div align="center">
 
-ServerStats tells you what your APIs are doing right now, and tells you fast when they aren't
-doing it well. Drop a per-client API key into your app, and every request you send through it —
-hits, latency, status codes — flows into a live dashboard and a rule engine that notifies your
-team the moment something looks wrong. It's multi-tenant from the ground up, so one deployment
-can serve any number of client applications, each with its own users, API keys, and alert rules.
+# ServerStats
 
-The backend itself is a small set of independently deployable services connected by a message
-queue, not a single process doing everything inline. That split means a traffic spike on the
-ingest path never slows down the dashboard, and a slow database write never makes a client's API
-call wait on us.
+### Know what your API is doing before your customers tell you.
 
-## What it does
+An asynchronous, multi-tenant backend for collecting API events, exploring performance, and routing alerts.
 
-- **Ingest at the edge, process in the background.** Every request your app makes is logged in
-  milliseconds — the write path only validates and queues, so ingest latency stays flat even
-  under bursty load.
-- **Real dashboards, not just raw logs.** Overview stats, top endpoints by hits/errors/latency,
-  time-series trends, and full-text log drilldown, all backed by pre-aggregated Postgres rollups
-  so the UI stays fast as data grows.
-- **Alerting that actually reaches someone.** Set a threshold and a cooldown, and get notified
-  over Slack, Discord, email, or a generic webhook the moment a rule fires — with an incident feed
-  so you can see what happened and when.
-- **Multi-tenant from day one.** Every client is fully isolated — its own users, API keys, alert
-  rules, and data retention policy — behind one shared deployment.
-- **Built to survive bad days.** Retry with backoff, dead-letter queues for poison messages, and
-  circuit breakers around every external dependency mean a struggling database degrades the
-  system gracefully instead of taking it down with it.
+[![Node.js 24](https://img.shields.io/badge/Node.js-24-339933?logo=node.js&logoColor=white)](#technology)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)](#technology)
+[![Express 5](https://img.shields.io/badge/Express-5-000000?logo=express&logoColor=white)](#technology)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](#quick-start)
+
+<img src="docs/assets/serverstats-site-screenshot.png" alt="ServerStats homepage showing the monitoring dashboard preview" width="900" />
+
+<sub>Live preview: [serverstats.space](https://www.serverstats.space)</sub>
+
+[Quick start](#quick-start) · [How it works](#how-it-works) · [API overview](#api-overview) · [Configuration](#configuration)
+
+</div>
+
+---
+
+## Monitoring, end to end
+
+| ⚡ **Collect** | 📊 **Understand** | 🔔 **Respond** |
+|---|---|---|
+| Validate and queue API events quickly, without waiting for database writes. | Explore hourly trends, top endpoints, errors, latency, and raw request logs. | Route threshold alerts to Slack, Discord, email, or a webhook, with an incident feed. |
+
+ServerStats serves multiple client applications from one deployment. Each tenant has its own users, API keys, alert rules, and retention policy.
 
 ## How it works
 
-A client application sends one event per API call it wants monitored, using its API key. That
-write is decoupled from processing: the HTTP layer only validates and publishes to RabbitMQ, then
-returns immediately. A separate consumer process handles the actual persistence, so ingest stays
-fast even if MongoDB or Postgres is briefly slow. A third process continuously evaluates alert
-rules against fresh metrics and dispatches notifications the moment one crosses its threshold.
+![ServerStats architecture: API events flow through RabbitMQ to background processing, storage, analytics, and alerts](docs/architecture.svg)
 
-![Architecture diagram](docs/architecture.svg)
+1. **Ingest:** `POST /api/v1/ingest` validates a write-enabled API key and event, applies per-key rate limiting, then publishes to RabbitMQ.
+2. **Process:** A separate consumer deduplicates events, stores raw hits in MongoDB, and updates hourly endpoint metrics in PostgreSQL.
+3. **Explore:** Analytics endpoints combine PostgreSQL aggregates with MongoDB logs for trends, endpoint drilldowns, and CSV exports.
+4. **Alert:** A worker checks rules against recent metrics and sends notifications when a threshold fires outside its cooldown.
 
-<sub>Source: [docs/architecture.mmd](docs/architecture.mmd). Regenerate after editing with:
-`npx @mermaid-js/mermaid-cli -i docs/architecture.mmd -o docs/architecture.svg -b white --theme neutral`</sub>
+Retries use backoff; exhausted or poison messages go to a dead-letter queue. Circuit breakers help prevent repeated calls to struggling dependencies.
 
-### Request/event flow
+## Quick start
 
-1. **Ingest** — a client POSTs to `/api/v1/ingest` with an `x-api-key` header. `validateApiKey`
-   resolves the key to a client and its write/read permissions, `rateLimiter` throttles per key via
-   Redis, and the payload is Zod-validated. The route only publishes an `API_HITS` event to
-   RabbitMQ (`eventProducer.publishApiHits`) and returns — it never touches Mongo/Postgres itself.
-2. **Consume** — `EventConsumer` (running in the separate `consumer` container/process) pulls
-   events off the queue with `noAck: false` and a configurable prefetch. Each message is deduped
-   through a Redis-backed idempotency store, then:
-   - the raw hit is written to MongoDB (`apiHits`, TTL set per-client from a cached retention
-     setting — see `ClientRetentionCache`),
-   - an hourly bucket in Postgres' `endpoint_metrics` is upserted (total hits, error hits, min/max/
-     total latency) with a bounded retry.
+**You’ll need** Docker Compose and `make`. Create a local `.env` first with the Postgres, MongoDB, Redis, RabbitMQ, and pgAdmin settings used by the containers. The file is git-ignored.
 
-   Failures are classified as retryable or non-retryable; retryable ones are re-queued with
-   backoff, everything else (or exhausted retries) goes to the `_dl` dead-letter queue. A circuit
-   breaker trips on repeated failures so the consumer backs off instead of hammering a struggling
-   database.
-3. **Analyze** — the dashboard reads aggregated stats from Postgres (`overview`, `top/hits`,
-   `top/errors`, `top/latency`, `timeseries`) and raw events from Mongo (`logs`, `endpoint`
-   drilldown, CSV `export`).
-4. **Alert** — `AlertingWorker` polls on an interval, evaluates each client's alert rules against
-   recent metrics, and — if a rule fires outside its cooldown — dispatches through whichever
-   channel(s) it's configured for (Slack, Discord, email, or a generic webhook) and records a fire
-   log entry in Mongo for the incident feed.
-
-## Multi-tenancy & auth
-
-Everything is scoped to a **client** (tenant). A `super_admin` onboards clients and their first
-`client_admin`; client admins can then create `client_user` accounts with a granular permission
-set (`canCreateApiKeys`, `canManageUsers`, `canViewRawLogs`, `canViewAnalytics`,
-`canManageSettings`, `canExportData`). Dashboard auth is a JWT in an httpOnly cookie; ingest auth
-is a per-client API key with independent read/write flags, and the two are never interchangeable.
-
-## Tech stack
-
-| Layer | Choice |
-|---|---|
-| Runtime | Node.js 24, TypeScript (strict) |
-| HTTP | Express 5 |
-| Message queue | RabbitMQ (amqplib), with a dead-letter queue for poison messages |
-| Document store | MongoDB (Mongoose) — clients, users, API keys, alert configs, fire log, audit log, raw API hits |
-| Relational store | PostgreSQL (Kysely) — `endpoint_metrics` hourly aggregates |
-| Cache / coordination | Redis (ioredis) — rate limiting, client retention TTL cache, consumer idempotency store |
-| Validation | Zod |
-| Auth | JWT + bcrypt, httpOnly cookies |
-| Logging | Winston + express-winston |
-
-## Project layout
-
-```
-src/
-  index.ts                       # HTTP API entrypoint
-  modules/
-    auth/                        # login, onboarding, JWT/cookie sessions
-    client/                      # tenant + user + API key management
-    ingest/                      # POST /ingest — validates + publishes to the queue
-    processor/                   # EventConsumer + DLQ consumer (separate entrypoints)
-    analytics/                   # overview/top/timeseries/logs/export, reads PG + Mongo
-    alerting/                    # alert CRUD API + AlertingWorker (poll/evaluate/dispatch)
-    audit/                       # admin action audit log
-  shared/
-    infra/                       # Mongo/Postgres/Redis/AMQP connections, resilience primitives
-    middleware/                  # auth, API key validation, rate limiting, error handling
-    config/                      # env schema + validation (fails loudly on boot, not at first use)
-```
-
-Every module follows the same shape — `routes → controllers → services → repos` — wired together
-by a per-module `*.dependency.ts` container. It's manual dependency injection, no framework, which
-keeps each layer easy to test in isolation.
-
-## Running it
-
-**Development** (hot reload via nodemon/ts-node, source bind-mounted into the container):
 ```bash
-make up-dev      # docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
-make down-dev
+make up
 ```
 
-**Production** (multi-stage build — compiles TypeScript, installs only prod dependencies, runs the
-compiled `dist/` as a non-root user, no source bind-mounts):
+Check that the API is healthy:
+
 ```bash
-make up          # build + start detached
-make up-with-logs
-make down
-./scripts/deploy.sh   # git pull, rebuild, restart, wait for healthcheck, prune images
+curl http://localhost:5000/health
 ```
 
-Both flows bring up Postgres, MongoDB, RabbitMQ, Redis, pgAdmin, `server-api`, and `consumer` via
-`docker-compose.yml`. The alerting worker and DLQ consumer (`start:alerting`, `start:dlq`) aren't
-wired into compose yet — run them with `npm run dev:alerting` / `dev:dlq` locally, or add a
-service block per the existing `consumer` pattern when you're ready to deploy them.
+Stop the stack with `make down`. For hot reload during development, use `make up-dev` and `make down-dev`.
 
-### npm scripts
-
-| Script | Purpose |
+| Local service | Address |
 |---|---|
-| `dev` / `dev:consumer` / `dev:alerting` / `dev:dlq` | nodemon + ts-node, per entrypoint |
-| `build` | `tsc` → `dist/` |
-| `start` / `start:consumer` / `start:alerting` / `start:dlq` | run the compiled entrypoint |
-| `migrate` / `migrate:down` | Postgres schema migrations (Kysely) |
-| `sync-indexes` | sync Mongo indexes to the model definitions |
-| `lint` / `typecheck` | ESLint / `tsc --noEmit` |
+| ServerStats API | `http://localhost:5000` |
+| Health check | `http://localhost:5000/health` |
+| RabbitMQ management | `http://localhost:15673` |
+| pgAdmin | `http://localhost:8081` |
+
+### Send a test event
+
+Use a write-enabled API key created for your client:
+
+```bash
+curl -X POST http://localhost:5000/api/v1/ingest \
+  -H 'content-type: application/json' \
+  -H 'x-api-key: YOUR_API_KEY' \
+  -d '{
+    "serviceName": "payments",
+    "endpoint": "/v1/charge",
+    "method": "POST",
+    "statusCode": 200,
+    "latencyMs": 84
+  }'
+```
+
+## API overview
+
+| Route | Purpose |
+|---|---|
+| `/api/v1/ingest` | Receive API hit events (API key) |
+| `/api/v1/analytics` | Overview, endpoint metrics, logs, and exports |
+| `/api/v1/alerting` | Manage alert rules and view incidents |
+| `/api/v1/auth` | Dashboard user authentication |
+| `/api/v1/admin/clients` | Tenant, user, and API key administration |
+| `/api/v1/audit-logs` | Review administrative activity |
+
+Dashboard sessions use JWTs in httpOnly cookies. Ingest keys are tenant-scoped and carry separate read/write permissions. Client users can also be assigned granular dashboard permissions.
+
+## Technology
+
+| Role | Tools |
+|---|---|
+| API | Node.js 24 · TypeScript · Express 5 · Zod |
+| Queue and workers | RabbitMQ · separate event consumer and alerting worker |
+| Storage | MongoDB for raw events and tenant data · PostgreSQL for hourly metrics |
+| Coordination | Redis for rate limits, caching, and idempotency |
+| Runtime | Docker Compose · multi-stage, non-root production containers |
 
 ## Configuration
 
-All env vars are parsed and validated once at boot (`shared/config/global.config.ts`) — a
-malformed value fails loudly at startup instead of surfacing as a runtime bug later. When
-`NODE_ENV=production`, `JWT_SECRET`, `POSTGRES_PASSWORD`, and `API_KEY_HMAC_SECRET` are required
-to be real values, with no dev fallback. See `.env` for the full list; the main groups are:
+Environment variables are validated when the app starts. In production, set real values for `JWT_SECRET`, `POSTGRES_PASSWORD`, and `API_KEY_HMAC_SECRET`; there are no development fallbacks for these secrets. The full schema and defaults are in [`global.config.ts`](src/shared/config/global.config.ts), and Compose also needs the database, RabbitMQ, and pgAdmin credentials referenced in [`docker-compose.yml`](docker-compose.yml).
 
-- **Core**: `NODE_ENV`, `PORT`, `CORS_ALLOWED_ORIGINS`
-- **Postgres / Mongo / Redis / RabbitMQ**: connection strings and credentials
-- **Consumer tuning**: prefetch count, upsert retry attempts, idempotency TTL, poison-message
-  failure threshold
-- **Resilience**: retry strategy (max retries, base/max delay, jitter) and circuit breaker
-  (failure threshold, cooldown, half-open probe count), shared by the consumer's RabbitMQ and
-  database calls
-- **Rate limiting**: window + max requests, with separate limits for ingest vs auth endpoints
+The health check returns `503` if MongoDB, PostgreSQL, or RabbitMQ is unavailable. Redis is reported in non-production responses but is non-fatal because rate limiting is designed to fail open.
 
-## Health check
+<details>
+<summary><strong>Developer commands</strong></summary>
 
-`GET /health` checks Mongo, Postgres, RabbitMQ, and Redis in parallel and returns `503` if any of
-the first three are down — Redis failing is non-fatal, since rate limiting is designed to fail
-open. In production the response omits per-connection detail; non-production environments get the
-full breakdown.
+| Command | Purpose |
+|---|---|
+| `npm run dev` | Run the API with hot reload |
+| `npm run dev:consumer` | Run the event consumer with hot reload |
+| `npm run dev:alerting` / `npm run dev:dlq` | Run the alerting or dead-letter worker locally |
+| `npm run build` | Compile TypeScript into `dist/` |
+| `npm run lint` / `npm run typecheck` | Check style and TypeScript types |
+| `npm run migrate` / `npm run migrate:down` | Apply or revert PostgreSQL migrations |
+| `npm run sync-indexes` | Sync MongoDB indexes with model definitions |
+
+</details>
+
+<details>
+<summary><strong>Project structure</strong></summary>
+
+```text
+src/modules/      auth, clients, ingest, processor, analytics, alerting, audit
+src/shared/       config, middleware, database and queue connections, resilience
+docs/             architecture source and rendered diagrams
+scripts/          migrations, deployment, index sync, and load-test utilities
+```
+
+Modules follow `routes → controllers → services → repos`, wired through small dependency containers.
+
+</details>
